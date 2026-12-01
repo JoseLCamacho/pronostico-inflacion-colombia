@@ -1,0 +1,7 @@
+output/
+*.html
+analisis_inflacion_files/
+.quarto/
+.Rhistory
+.RData
+.Rproj.user/
