@@ -1,0 +1,910 @@
+---
+title: "Inflación en Colombia: identificación, volatilidad y pronóstico"
+subtitle: "Modelos ARMA, SARIMA y GARCH sobre la inflación mensual, 2001–2026"
+author: "José Luis Camacho Mazabuel"
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+    df-print: kable
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: paquetes
+paquetes <- c("dplyr", "tidyr", "lubridate", "ggplot2", "ggrepel", "scales", "knitr",
+              "forecast", "urca", "strucchange", "patchwork", "zoo")
+faltan <- paquetes[!paquetes %in% rownames(installed.packages())]
+if (length(faltan) > 0) install.packages(faltan)
+invisible(lapply(paquetes, library, character.only = TRUE))
+
+dir_salida <- "output"
+dir.create(dir_salida, showWarnings = FALSE)
+```
+
+# Datos
+
+Índice de precios al consumidor (base diciembre de 2018 = 100) e inflación anual total,
+mensuales desde julio de 1954. Fuente: DANE, series publicadas por el Banco de la República
+(graficador interactivo, series 15000 y 15270). Para actualizar la base con el último dato:
+`Rscript scripts/actualizar_datos.R`.
+
+```{r}
+#| label: carga
+ipc <- read.csv("data/ipc_banrep.csv") %>%
+  transmute(fecha  = as.Date(fecha),
+            indice = indice_ipc,
+            anual  = inflacion_anual) %>%
+  arrange(fecha)
+
+# Inflación mensual a partir del índice: mensual_t = (I_t / I_{t-1} - 1) * 100
+#
+# Precisión: el Banco publica el índice (base dic-2018 = 100) con DOS decimales. En los años
+# 50 a 80 el índice vale 0,03 ... 0,90, así que el redondeo destruye la información (salen
+# inflaciones de 0 % o 40 % que no existieron). Solo se calculan variaciones cuando el índice
+# de referencia es >= 5 (desde abril de 1989); con eso el error de redondeo es menor a 0,1 pp.
+# La inflación anual sí se toma tal como la publica el Banco.
+umbral_precision <- 5
+ipc <- ipc %>%
+  mutate(mensual = ifelse(lag(indice) >= umbral_precision, (indice / lag(indice) - 1) * 100, NA))
+
+stopifnot(all(diff(ipc$fecha) <= 31), !anyDuplicated(ipc$fecha))
+cat("Periodo:", format(min(ipc$fecha), "%b-%Y"), "a", format(max(ipc$fecha), "%b-%Y"),
+    "|", nrow(ipc), "observaciones\n")
+```
+
+```{r}
+cat("Inflación mensual confiable desde:", format(min(ipc$fecha[!is.na(ipc$mensual)]), "%b-%Y"), "\n")
+```
+
+```{r}
+tail(ipc, 6) %>% kable(digits = 2, caption = "Últimas observaciones")
+```
+
+```{r}
+meses_esperados <- seq(min(ipc$fecha), max(ipc$fecha), by = "month")
+faltantes <- as.Date(setdiff(meses_esperados, ipc$fecha), origin = "1970-01-01")
+cat("Meses faltantes:", if (length(faltantes) == 0) "ninguno" else format(faltantes, "%b-%Y"), "\n")
+```
+
+```{r}
+ultimo <- tail(ipc, 1)
+cat(sprintf("Último dato (%s): mensual = %.2f %% | anual = %.2f %%\n",
+            format(ultimo$fecha, "%b-%Y"), ultimo$mensual, ultimo$anual))
+```
+
+## Análisis descriptivo de toda la serie
+
+```{r}
+resumen <- function(x) {
+  x <- na.omit(x); n <- length(x); m <- mean(x); s <- sd(x)
+  asim <- sum((x - m)^3) / n / (sum((x - m)^2) / n)^1.5
+  kurt <- sum((x - m)^4) / n / (sum((x - m)^2) / n)^2
+  jb   <- n / 6 * (asim^2 + (kurt - 3)^2 / 4)
+  c(N = n, Media = m, Mediana = median(x), `Desv. est.` = s,
+    `Coef. variación` = s / abs(m), Mínimo = min(x), Máximo = max(x),
+    P25 = unname(quantile(x, .25)), P75 = unname(quantile(x, .75)),
+    Asimetría = asim, Curtosis = kurt, `Jarque-Bera` = jb,
+    `p-valor JB` = pchisq(jb, df = 2, lower.tail = FALSE))
+}
+
+vars <- c(`Índice IPC` = "indice", `Inflación mensual (%)` = "mensual",
+          `Inflación anual (%)` = "anual")
+vars <- vars[sapply(vars, function(v) any(!is.na(ipc[[v]])))]
+tabla_desc <- sapply(vars, function(v) resumen(ipc[[v]]))
+colnames(tabla_desc) <- names(vars)
+kable(tabla_desc, digits = 3, caption = "Estadísticas descriptivas – toda la muestra")
+```
+
+```{r}
+fecha_de <- function(v, f) format(ipc$fecha[f(ipc[[v]], na.rm = TRUE) == ipc[[v]] & !is.na(ipc[[v]])][1], "%b-%Y")
+tibble(Variable = names(vars),
+       `Fecha del máximo` = sapply(vars, fecha_de, f = max),
+       `Fecha del mínimo` = sapply(vars, fecha_de, f = min)) %>%
+  kable(caption = "¿Cuándo ocurrieron los extremos?")
+```
+
+```{r}
+ipc %>%
+  filter(!is.na(anual)) %>%
+  mutate(Periodo = paste0(floor(year(fecha) / 10) * 10, "s")) %>%
+  group_by(Periodo) %>%
+  summarise(Meses = n(),
+            `Media anual (%)` = mean(anual), `Desv. est.` = sd(anual),
+            `Mín.` = min(anual), `Máx.` = max(anual),
+            `Media mensual (%)` = mean(mensual, na.rm = TRUE),
+            `% meses con inflación < 10 %` = mean(anual < 10) * 100) %>%
+  kable(digits = 2, caption = "Inflación anual por década")
+```
+
+```{r}
+ipc %>%
+  select(fecha, mensual, anual) %>%
+  pivot_longer(-fecha, names_to = "serie", values_to = "valor") %>%
+  filter(!is.na(valor)) %>%
+  mutate(serie = recode(serie, mensual = "Inflación mensual (%)", anual = "Inflación anual (%)")) %>%
+  ggplot(aes(valor)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 40, fill = "#1f5f8b", alpha = .75) +
+  geom_density(colour = "#c0392b", linewidth = .8) +
+  facet_wrap(~ serie, scales = "free") +
+  labs(title = "Distribución de la inflación", x = NULL, y = "Densidad") +
+  theme_minimal(base_size = 12)
+```
+
+## Línea de tiempo con hitos históricos
+
+```{r}
+# Mes en que la inflación anual cae por primera vez por debajo de 10 % (después de 1990)
+un_digito <- ipc %>% filter(fecha >= as.Date("1990-01-01"), anual < 10) %>% slice(1) %>% pull(fecha)
+
+hitos <- tribble(
+  ~fecha,              ~etiqueta,
+  as.Date("1991-07-01"), "1991: Constitución,\nBanRep independiente",
+  as.Date("1999-09-01"), "1999: crisis, libre flotación\ne inflación objetivo",
+  as.Date("2001-11-01"), "2001: meta de largo\nplazo de 3 %",
+  as.Date("2008-06-01"), "2008: choque de alimentos\ny materias primas",
+  as.Date("2010-01-01"), "2010: rango meta 2 %–4 %",
+  as.Date("2016-07-01"), "2016: El Niño, devaluación\ny paro camionero",
+  as.Date("2019-01-01"), "2019: nueva base IPC\n(dic-2018 = 100)",
+  as.Date("2020-09-01"), "Sep-2020: fin del aislamiento\nobligatorio (reapertura)",
+  as.Date("2020-12-01"), "Dic-2020: COVID-19,\nmínimo de décadas",
+  as.Date("2021-05-01"), "2021: paro nacional",
+  as.Date("2023-03-01"), "Mar-2023: pico\npost-pandemia",
+  max(ipc$fecha),        paste0(format(max(ipc$fecha), "%b-%Y"), ": último dato")
+)
+if (length(un_digito) == 1)
+  hitos <- bind_rows(hitos, tibble(fecha = un_digito,
+                                   etiqueta = paste0(format(un_digito, "%b-%Y"),
+                                                     ": inflación a un dígito")))
+
+# Valor de la inflación en cada hito (y solo los hitos dentro de la muestra)
+hitos <- hitos %>%
+  filter(fecha >= min(ipc$fecha[!is.na(ipc$anual)]), fecha <= max(ipc$fecha)) %>%
+  left_join(ipc %>% select(fecha, anual), by = "fecha") %>%
+  arrange(fecha)
+
+kable(hitos %>% mutate(etiqueta = gsub("\n", " ", etiqueta),
+                       fecha = format(fecha, "%b-%Y")),
+      digits = 2, col.names = c("Fecha", "Hito", "Inflación anual (%)"))
+```
+
+```{r}
+#| fig-width: 13
+#| fig-height: 7
+serie_graf <- ipc %>% filter(!is.na(anual))
+banda_meta <- tibble(xmin = as.Date("2010-01-01"), xmax = max(serie_graf$fecha),
+                     ymin = 2, ymax = 4)
+corte <- as.Date("1999-06-01")
+techo <- max(serie_graf$anual[serie_graf$fecha >= corte], 0) + 3   # franja libre para etiquetas
+
+g <- ggplot(serie_graf, aes(fecha, anual)) +
+  geom_rect(data = banda_meta, inherit.aes = FALSE,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax),
+            fill = "#2e8b57", alpha = .15) +
+  geom_hline(yintercept = 10, linetype = "dashed", colour = "grey45") +
+  annotate("text", x = min(serie_graf$fecha), y = 10, label = "10 %: umbral de un dígito",
+           hjust = 0, vjust = -0.5, size = 3.3, colour = "grey35") +
+  geom_vline(data = hitos, aes(xintercept = fecha), colour = "grey75", linewidth = .3) +
+  geom_line(colour = "#1f5f8b", linewidth = .8) +
+  geom_point(data = hitos, aes(fecha, anual), colour = "#c0392b", size = 2.6) +
+  # Hitos desde 1999: etiquetas en la franja libre por encima de la serie
+  geom_label_repel(data = filter(hitos, fecha >= corte), aes(fecha, anual, label = etiqueta),
+                   size = 3, label.size = .15, fill = "white", alpha = .95,
+                   min.segment.length = 0, segment.colour = "#c0392b", segment.size = .35,
+                   box.padding = .5, force = 3, max.overlaps = Inf, seed = 123,
+                   ylim = c(techo, NA), xlim = c(corte - 365, NA), direction = "both") +
+  # Hitos anteriores a 1999: etiqueta encima del punto
+  geom_label_repel(data = filter(hitos, fecha < corte), aes(fecha, anual, label = etiqueta),
+                   size = 3, label.size = .15, fill = "white", alpha = .95,
+                   min.segment.length = 0, segment.colour = "#c0392b", segment.size = .35,
+                   nudge_y = 5, seed = 123) +
+  expand_limits(y = techo + 14) +
+  scale_x_date(date_breaks = ifelse(diff(range(serie_graf$fecha)) > 365 * 40, "5 years", "2 years"),
+               date_labels = "%Y", expand = expansion(mult = c(.01, .03))) +
+  scale_y_continuous(labels = label_percent(scale = 1, accuracy = 1)) +
+  labs(title = "Colombia: inflación anual al consumidor y principales hitos",
+       subtitle = paste0("Variación anual del IPC, ", format(min(serie_graf$fecha), "%b-%Y"), " a ",
+                         format(max(serie_graf$fecha), "%b-%Y"),
+                         ". Banda verde: rango meta del Banco de la República (2 %–4 %)."),
+       x = NULL, y = "Inflación anual",
+       caption = "Fuente: DANE (IPC); series del Banco de la República. Elaboración propia.") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"), panel.grid.minor = element_blank())
+
+g
+```
+
+# a) Identificación de los procesos generadores de datos
+
+## a.1 Serie a modelar y periodo
+
+```{r}
+fin_muestra <- as.Date("2026-10-01")   # último mes usado para estimar
+y_df <- ipc %>%
+  filter(fecha >= as.Date("2001-01-01"), fecha <= fin_muestra) %>%
+  mutate(mes = month(fecha, label = TRUE, abbr = TRUE))
+y <- ts(y_df$mensual, start = c(2001, 1), frequency = 12)
+cat("Observaciones:", length(y), "| de", format(min(y_df$fecha), "%b-%Y"),
+    "a", format(max(y_df$fecha), "%b-%Y"), "\n")
+```
+
+```{r}
+comp <- ipc %>%
+  mutate(suma12 = zoo::rollsumr(mensual, 12, fill = NA)) %>%
+  filter(fecha >= as.Date("2001-01-01"), fecha <= fin_muestra)
+
+# 1) La anual es (casi) la suma de las 12 mensuales
+cat(sprintf("Correlación anual vs. suma de 12 mensuales: %.4f | diferencia media: %.2f pp\n",
+            cor(comp$anual, comp$suma12), mean(comp$anual - comp$suma12)))
+```
+
+```{r}
+# 2) Persistencia (FAC) y volatilidad de cada serie
+fac_m <- acf(comp$mensual, lag.max = 12, plot = FALSE)$acf[-1]
+fac_a <- acf(comp$anual,   lag.max = 12, plot = FALSE)$acf[-1]
+curt  <- function(x) mean((x - mean(x))^4) / mean((x - mean(x))^2)^2
+tibble(Serie = c("Inflación mensual", "Inflación anual"),
+       `FAC rezago 1` = c(fac_m[1], fac_a[1]),
+       `FAC rezago 6` = c(fac_m[6], fac_a[6]),
+       `FAC rezago 12` = c(fac_m[12], fac_a[12]),
+       `Coef. variación` = c(sd(comp$mensual) / mean(comp$mensual), sd(comp$anual) / mean(comp$anual)),
+       Curtosis = c(curt(comp$mensual), curt(comp$anual))) %>%
+  kable(digits = 2, caption = "Inflación mensual vs. anual, 2001–2026")
+```
+
+```{r}
+#| fig-height: 7
+g1 <- ggplot(y_df, aes(fecha, mensual)) +
+  geom_hline(yintercept = mean(y), linetype = "dashed", colour = "grey50") +
+  geom_line(colour = "#1f5f8b", linewidth = .6) +
+  labs(title = "Inflación mensual, 2001–2026", x = NULL, y = "%") +
+  theme_minimal(base_size = 11)
+g2 <- ggplot(y_df, aes(mes, mensual)) +
+  geom_boxplot(fill = "#1f5f8b", alpha = .35, outlier.colour = "#c0392b") +
+  stat_summary(fun = mean, geom = "point", colour = "#c0392b", size = 2) +
+  labs(title = "Distribución por mes (punto rojo = media)", x = NULL, y = "%") +
+  theme_minimal(base_size = 11)
+fig_a2 <- g1 / g2
+fig_a2
+```
+
+## a.2 ¿Por qué desde 2001? Prueba de quiebres de Bai y Perron
+
+```{r}
+bp_df  <- ipc %>% filter(fecha >= as.Date("1990-01-01"), !is.na(mensual))
+bp_y   <- ts(bp_df$mensual, start = c(year(bp_df$fecha[1]), month(bp_df$fecha[1])), frequency = 12)
+bp_mes <- factor(cycle(bp_y))
+bp     <- breakpoints(bp_y ~ bp_mes, h = 36)
+n_bp   <- which.min(summary(bp)$RSS["BIC", ]) - 1
+fechas_bp <- bp_df$fecha[bp$breakpoints[seq_len(n_bp)]]
+ic_bp <- confint(bp, breaks = n_bp)$confint
+tibble(Quiebre = seq_len(n_bp),
+       `Fecha estimada` = format(fechas_bp, "%b-%Y"),
+       `IC 95 % desde` = format(bp_df$fecha[ic_bp[, 1]], "%b-%Y"),
+       `IC 95 % hasta` = format(bp_df$fecha[ic_bp[, 3]], "%b-%Y")) %>%
+  kable(caption = "Quiebres en la media de la inflación mensual (Bai-Perron, BIC)")
+```
+
+```{r}
+seg <- breakfactor(bp, breaks = n_bp)
+tibble(Tramo = paste("Tramo", seq_along(levels(seg))),
+       Desde = format(tapply(bp_df$fecha, seg, min) %>% as.Date(origin = "1970-01-01"), "%b-%Y"),
+       Hasta = format(tapply(bp_df$fecha, seg, max) %>% as.Date(origin = "1970-01-01"), "%b-%Y"),
+       `Media (%)` = tapply(bp_df$mensual, seg, mean),
+       `Desv. est.` = tapply(bp_df$mensual, seg, sd)) %>%
+  kable(digits = 3, caption = "Inflación mensual antes y después del quiebre")
+```
+
+## a.3 Estacionariedad
+
+```{r}
+adf  <- ur.df(y, type = "drift", lags = 12, selectlags = "BIC")
+# La estacionalidad determinística sesga el ADF hacia no rechazar: se repite la prueba
+# sobre la serie desestacionalizada (residuo de la regresión en dummies mensuales)
+y_desest <- ts(residuals(lm(as.numeric(y) ~ factor(cycle(y)))), start = c(2001, 1), frequency = 12)
+adf_d <- ur.df(y_desest, type = "none", lags = 12, selectlags = "BIC")
+pp   <- ur.pp(y, type = "Z-tau", model = "constant", lags = "short")
+kpss <- ur.kpss(y, type = "mu", lags = "short")
+
+tibble(
+  Prueba = c("ADF (constante, rezagos por BIC)", "ADF sobre serie desestacionalizada",
+             "Phillips-Perron (Z-tau, constante)", "KPSS (nivel)"),
+  `H0` = c("Raíz unitaria", "Raíz unitaria", "Raíz unitaria", "Estacionaria"),
+  Estadístico = c(adf@teststat[1], adf_d@teststat[1], pp@teststat[1], kpss@teststat[1]),
+  `Valor crítico 5 %` = c(adf@cval[1, "5pct"], adf_d@cval[1, "5pct"], pp@cval[1, "5pct"], kpss@cval[1, "5pct"]),
+  Decisión = c(ifelse(adf@teststat[1] < adf@cval[1, "5pct"], "Rechaza H0 → estacionaria", "No rechaza H0"),
+               ifelse(adf_d@teststat[1] < adf_d@cval[1, "5pct"], "Rechaza H0 → estacionaria", "No rechaza H0"),
+               ifelse(pp@teststat[1]  < pp@cval[1, "5pct"],  "Rechaza H0 → estacionaria", "No rechaza H0"),
+               ifelse(kpss@teststat[1] > kpss@cval[1, "5pct"], "Rechaza H0 → no estacionaria", "No rechaza H0 → estacionaria"))
+) %>% kable(digits = 3, caption = "Pruebas de raíz unitaria y estacionariedad, inflación mensual 2001–2026")
+```
+
+```{r}
+adf_specs <- lapply(c(none = "none", drift = "drift", trend = "trend"),
+                    function(tp) ur.df(y_desest, type = tp, lags = 12, selectlags = "BIC"))
+fila_adf <- function(a, nombre) {
+  cf <- a@testreg$coefficients
+  est <- a@teststat[1, ]; vc <- a@cval[, "5pct"]
+  tibble(Especificación = nombre,
+         `Rezagos (BIC)` = sum(grepl("diff.lag", rownames(cf))),
+         Estadístico = names(est),
+         Valor = unname(est), `VC 5 %` = unname(vc[names(est)]),
+         `Rechaza H0` = ifelse(grepl("tau", names(est)), est < vc[names(est)], est > vc[names(est)]),
+         `LB Q(12) residuos (p)` = Box.test(a@res, 12, "Ljung-Box")$p.value)
+}
+tabla_adf <- bind_rows(fila_adf(adf_specs$none,  "Sin constante"),
+                       fila_adf(adf_specs$drift, "Con constante"),
+                       fila_adf(adf_specs$trend, "Con constante y tendencia")) %>%
+  mutate(`Rechaza H0` = ifelse(`Rechaza H0`, "Sí", "No"))
+tabla_adf %>% kable(digits = 3, caption = "ADF sobre la serie desestacionalizada: tres especificaciones y pruebas φ")
+```
+
+```{r}
+cat("Significancia de los términos deterministas (modelo con tendencia):\n")
+print(round(adf_specs$trend@testreg$coefficients[c("(Intercept)", "tt"), ], 3))
+```
+
+## a.4 Estacionalidad: ¿determinística o estocástica?
+
+```{r}
+# 1) ¿Son significativas las dummies mensuales? (prueba F)
+reg_est <- lm(mensual ~ mes, data = y_df %>% mutate(mes = factor(as.character(mes), levels = levels(mes))))
+f_est   <- anova(lm(mensual ~ 1, data = y_df), reg_est)
+
+# 2) ¿Hace falta una diferencia estacional? (Canova-Hansen y OCSB)
+ch   <- nsdiffs(y, test = "ch")
+ocsb <- nsdiffs(y, test = "ocsb")
+
+tibble(
+  Prueba = c("F de dummies mensuales", "Canova-Hansen", "OCSB"),
+  `H0` = c("No hay estacionalidad determinística", "Estacionalidad estable (determinística)",
+           "Raíz unitaria estacional"),
+  Resultado = c(sprintf("F = %.2f, p = %.4f", f_est$F[2], f_est$`Pr(>F)`[2]),
+                paste("Diferencias estacionales sugeridas:", ch),
+                paste("Diferencias estacionales sugeridas:", ocsb))
+) %>% kable(caption = "Pruebas de estacionalidad")
+```
+
+```{r}
+cat(sprintf("R² de las dummies mensuales: %.2f\n", summary(reg_est)$r.squared))
+```
+
+## a.5 Funciones de autocorrelación (FAC) y autocorrelación parcial (FACP)
+
+```{r}
+#| fig-height: 7
+tema_fac <- theme_minimal(base_size = 10)
+fig_a3 <- (ggAcf(y, lag.max = 36) + labs(title = "FAC – inflación mensual") + tema_fac |
+ ggPacf(y, lag.max = 36) + labs(title = "FACP – inflación mensual") + tema_fac) /
+(ggAcf(y_desest, lag.max = 36) + labs(title = "FAC – desestacionalizada (sin dummies)") + tema_fac |
+ ggPacf(y_desest, lag.max = 36) + labs(title = "FACP – desestacionalizada (sin dummies)") + tema_fac)
+fig_a3
+```
+
+```{r}
+fac  <- acf(y, lag.max = 36, plot = FALSE)$acf[-1]
+facp <- pacf(y, lag.max = 36, plot = FALSE)$acf
+fac_d  <- acf(y_desest, lag.max = 36, plot = FALSE)$acf[-1]
+facp_d <- pacf(y_desest, lag.max = 36, plot = FALSE)$acf
+banda <- 1.96 / sqrt(length(y))
+rez <- c(1:6, 11:13, 24, 36)
+tibble(Rezago = rez, FAC = fac[rez], FACP = facp[rez],
+       `FAC desest.` = fac_d[rez], `FACP desest.` = facp_d[rez]) %>%
+  kable(digits = 2, caption = sprintf("Valores clave (banda de significancia ±%.2f)", banda))
+```
+
+## a.6 Candidatos y selección de los dos PGD
+
+```{r}
+X_mes <- model.matrix(~ factor(cycle(y)))[, -1]
+colnames(X_mes) <- month.abb[2:12]
+
+rejilla <- function(p_max = 3, q_max = 3, estacional = NULL, xreg = NULL) {
+  out <- list()
+  for (p in 0:p_max) for (q in 0:q_max) {
+    est <- if (is.null(estacional)) c(0, 0, 0) else estacional
+    m <- try(Arima(y, order = c(p, 0, q), seasonal = est, xreg = xreg,
+                   include.mean = TRUE, method = "ML"), silent = TRUE)
+    if (!inherits(m, "try-error"))
+      out[[length(out) + 1]] <- tibble(p = p, q = q, AIC = m$aic, BIC = m$bic)
+  }
+  bind_rows(out) %>% arrange(BIC)
+}
+
+cand1 <- rejilla(xreg = X_mes)
+cand1 %>% head(6) %>%
+  kable(digits = 2, caption = "PGD 1 – ARMA(p,q) + dummies mensuales: mejores 6 por BIC")
+```
+
+```{r}
+cand2 <- bind_rows(
+  rejilla(estacional = list(order = c(1, 0, 0), period = 12)) %>% mutate(Estacional = "(1,0,0)12"),
+  rejilla(estacional = list(order = c(2, 0, 0), period = 12)) %>% mutate(Estacional = "(2,0,0)12"),
+  rejilla(estacional = list(order = c(1, 0, 1), period = 12)) %>% mutate(Estacional = "(1,0,1)12")
+) %>% arrange(BIC)
+cand2 %>% head(6) %>%
+  kable(digits = 2, caption = "PGD 2 – SARIMA(p,0,q)(P,0,Q)12: mejores 6 por BIC")
+```
+
+```{r}
+# Órdenes elegidos (decisión del analista con base en FAC/FACP y criterios de información)
+pgd1_ord <- c(1, 0, 2)               # ARMA(1,2) + dummies mensuales
+pgd2_ord <- c(1, 0, 0)               # SARIMA(1,0,0)(1,0,1)12
+pgd2_est <- c(1, 0, 1)
+cat(sprintf("PGD 1: ARMA(%d,%d) + 11 dummies mensuales\n", pgd1_ord[1], pgd1_ord[3]))
+cat(sprintf("PGD 2: SARIMA(%d,0,%d)(%d,0,%d)12\n", pgd2_ord[1], pgd2_ord[3], pgd2_est[1], pgd2_est[3]))
+```
+
+```{r}
+pgd1 <- Arima(y, order = pgd1_ord, xreg = X_mes, include.mean = TRUE, method = "ML")
+pgd2 <- Arima(y, order = pgd2_ord, seasonal = list(order = pgd2_est, period = 12),
+              include.mean = TRUE, method = "ML")
+tibble(PGD = c("1: ARMA(1,2) + dummies", "2: SARIMA(1,0,0)(1,0,1)12"),
+       `Log-veros.` = c(pgd1$loglik, pgd2$loglik), AIC = c(pgd1$aic, pgd2$aic),
+       BIC = c(pgd1$bic, pgd2$bic), `Parámetros` = c(length(coef(pgd1)), length(coef(pgd2)))) %>%
+  kable(digits = 2, caption = "Comparación de los dos PGD identificados")
+```
+
+# b) Estimación y condiciones de estacionariedad e invertibilidad
+
+```{r}
+tabla_coef <- function(m) {
+  b  <- coef(m); se <- sqrt(diag(m$var.coef)); z <- b / se
+  tibble(Parámetro = names(b), Estimación = b, `Error est.` = se, z = z,
+         `p-valor` = 2 * pnorm(-abs(z)),
+         Sig. = cut(2 * pnorm(-abs(z)), c(-Inf, .01, .05, .1, Inf), c("***", "**", "*", "")))
+}
+# Raíces de los polinomios. Condición: |raíz| > 1 (equivalente: inversa dentro del círculo unitario)
+raices <- function(m) {
+  b <- coef(m)
+  pol <- function(prefijo, signo) {
+    k <- b[grepl(paste0("^", prefijo, "[0-9]+$"), names(b))]
+    if (length(k) == 0) return(NULL)
+    r <- polyroot(c(1, signo * k))
+    tibble(Polinomio = prefijo, Raíz = format(round(r, 3)), Módulo = Mod(r))
+  }
+  bind_rows(pol("ar", -1), pol("ma", 1), pol("sar", -1), pol("sma", 1))
+}
+```
+
+## b.1 PGD 1: ARMA(1,2) + dummies mensuales
+
+```{r}
+tabla_coef(pgd1) %>% kable(digits = 4, caption = "PGD 1 – coeficientes estimados")
+raices(pgd1) %>% kable(digits = 3, caption = "PGD 1 – raíces de los polinomios AR y MA")
+```
+
+## b.2 PGD 2: SARIMA(1,0,0)(1,0,1)₁₂
+
+```{r}
+tabla_coef(pgd2) %>% kable(digits = 4, caption = "PGD 2 – coeficientes estimados")
+raices(pgd2) %>% kable(digits = 4, caption = "PGD 2 – raíces de los polinomios")
+```
+
+```{r}
+autoplot(pgd1) + labs(title = "PGD 1 – raíces inversas") + theme_minimal(base_size = 10) |
+autoplot(pgd2) + labs(title = "PGD 2 – raíces inversas") + theme_minimal(base_size = 10)
+```
+
+```{r}
+tibble(PGD = c("1: ARMA(1,2) + dummies", "2: SARIMA(1,0,0)(1,0,1)12"),
+       `Log-veros.` = c(pgd1$loglik, pgd2$loglik), AIC = c(pgd1$aic, pgd2$aic),
+       BIC = c(pgd1$bic, pgd2$bic), `σ² residual` = c(pgd1$sigma2, pgd2$sigma2),
+       `Mín. |raíz| AR` = c(min(Mod(polyroot(c(1, -coef(pgd1)["ar1"])))),
+                            min(Mod(polyroot(c(1, -coef(pgd2)["ar1"]))),
+                                Mod(polyroot(c(1, rep(0, 11), -coef(pgd2)["sar1"]))))),
+       `Mín. |raíz| MA` = c(min(Mod(polyroot(c(1, coef(pgd1)[c("ma1", "ma2")])))),
+                            min(Mod(polyroot(c(1, rep(0, 11), coef(pgd2)["sma1"])))))) %>%
+  kable(digits = 4, caption = "Resumen de estimación y condiciones")
+```
+
+# c) Validación de los supuestos del término de error
+
+```{r}
+arch_lm <- function(e, q) {            # Prueba LM de Engle: e_t^2 sobre q rezagos de e^2
+  e2 <- e^2; X <- embed(e2, q + 1)
+  r2 <- summary(lm(X[, 1] ~ X[, -1]))$r.squared
+  lm_stat <- nrow(X) * r2
+  c(estadistico = lm_stat, p = pchisq(lm_stat, q, lower.tail = FALSE))
+}
+jb_test <- function(e) {
+  n <- length(e); m <- mean(e); s2 <- mean((e - m)^2)
+  S <- mean((e - m)^3) / s2^1.5; K <- mean((e - m)^4) / s2^2
+  jb <- n / 6 * (S^2 + (K - 3)^2 / 4)
+  c(S = S, K = K, JB = jb, p = pchisq(jb, 2, lower.tail = FALSE))
+}
+validar <- function(e, k_arma, nombre) {
+  e <- as.numeric(e)
+  tt <- t.test(e, mu = 0)
+  lb <- sapply(c(12, 24, 36), function(h) Box.test(e, lag = h, type = "Ljung-Box", fitdf = k_arma)$p.value)
+  lb2 <- sapply(c(12, 24), function(h) Box.test(e^2, lag = h, type = "Ljung-Box")$p.value)
+  a1 <- arch_lm(e, 1); a12 <- arch_lm(e, 12)
+  jb <- jb_test(e); sw <- shapiro.test(e)
+  tibble(
+    Supuesto = c("Media cero", rep("No autocorrelación", 3), rep("Varianza constante", 4), rep("Normalidad", 2)),
+    Prueba = c("t de la media", "Ljung-Box Q(12)", "Ljung-Box Q(24)", "Ljung-Box Q(36)",
+               "Ljung-Box Q²(12)", "Ljung-Box Q²(24)", "ARCH-LM (1 rezago)", "ARCH-LM (12 rezagos)",
+               sprintf("Jarque-Bera (S = %.2f, K = %.2f)", jb["S"], jb["K"]), "Shapiro-Wilk"),
+    `p-valor` = c(tt$p.value, lb, lb2, a1["p"], a12["p"], jb["p"], sw$p.value)
+  ) %>% mutate(`¿Se cumple? (5 %)` = ifelse(`p-valor` > 0.05, "Sí", "No")) %>%
+    rename(!!nombre := `p-valor`)
+}
+graf_resid <- function(e, titulo) {
+  d <- tibble(fecha = y_df$fecha, e = as.numeric(e))
+  (ggplot(d, aes(fecha, e)) + geom_hline(yintercept = 0, colour = "grey50") +
+     geom_line(colour = "#1f5f8b", linewidth = .4) + labs(title = paste(titulo, "– residuos"), x = NULL, y = NULL) |
+   ggplot(d, aes(sample = e)) + stat_qq(colour = "#1f5f8b", size = .8) + stat_qq_line(colour = "#c0392b") +
+     labs(title = "Gráfico Q-Q normal", x = "Teórico", y = "Muestral")) /
+  (ggAcf(d$e, lag.max = 36) + labs(title = "FAC de los residuos") |
+   ggAcf(d$e^2, lag.max = 36) + labs(title = "FAC de los residuos al cuadrado")) &
+    theme_minimal(base_size = 10)
+}
+```
+
+## c.1 PGD 1
+
+```{r}
+#| fig-height: 7
+e1 <- residuals(pgd1)
+validar(e1, k_arma = 3, "p-valor") %>% kable(digits = 4, caption = "PGD 1 – validación de supuestos")
+fig_a4 <- graf_resid(e1, "PGD 1")
+fig_a4
+```
+
+## c.2 PGD 2
+
+```{r}
+#| fig-height: 7
+e2 <- residuals(pgd2)
+validar(e2, k_arma = 3, "p-valor") %>% kable(digits = 4, caption = "PGD 2 – validación de supuestos")
+graf_resid(e2, "PGD 2")
+```
+
+# d) Modelos de heterocedasticidad condicional
+
+## d.1 Identificación del orden ARCH
+
+```{r}
+e1_2 <- as.numeric(residuals(pgd1))^2
+facp_e2 <- pacf(e1_2, lag.max = 12, plot = FALSE)$acf
+cat(sprintf("FACP de û² (rezagos 1-12): %s\nBanda de significancia: ±%.3f\n",
+            paste(round(facp_e2, 3), collapse = ", "), 1.96 / sqrt(length(e1_2))))
+```
+
+```{r}
+(ggAcf(e1_2, lag.max = 24) + labs(title = "FAC de los residuos al cuadrado (PGD 1)") |
+ ggPacf(e1_2, lag.max = 24) + labs(title = "FACP de los residuos al cuadrado (PGD 1)")) &
+  theme_minimal(base_size = 10)
+```
+
+## d.2 Estimación
+
+Los modelos ARMA(1,2)-GARCH se estiman por máxima verosimilitud con un filtro propio, lo que
+permite mantener las 11 dummies mensuales en la ecuación de la media.
+
+```{r}
+# Filtro: devuelve residuos, varianzas condicionales y log-verosimilitud
+garch_filtro <- function(par, y, X, p_ar = 1, q_ma = 2, tipo = "garch", dist = "norm") {
+  k  <- ncol(X); i <- 0
+  c0 <- par[i <- i + 1]; beta_x <- par[(i + 1):(i + k)]; i <- i + k
+  phi <- par[(i + 1):(i + p_ar)]; i <- i + p_ar
+  th  <- par[(i + 1):(i + q_ma)]; i <- i + q_ma
+  om <- par[i <- i + 1]; al <- par[i <- i + 1]
+  be <- if (tipo == "garch") par[i <- i + 1] else 0
+  nu <- if (dist == "std") par[i <- i + 1] else Inf
+  n <- length(y); u <- y - c0 - as.vector(X %*% beta_x)
+  eps <- numeric(n); h <- numeric(n); h[1] <- var(u)
+  for (t in 1:n) {
+    ar_part <- if (t > p_ar) sum(phi * u[(t - 1):(t - p_ar)]) else 0
+    ma_part <- sum(th[seq_len(min(q_ma, t - 1))] * eps[(t - 1):(t - min(q_ma, t - 1))][seq_len(min(q_ma, t - 1))])
+    if (t == 1) ma_part <- 0
+    eps[t] <- u[t] - ar_part - ma_part
+    if (t > 1) h[t] <- om + al * eps[t - 1]^2 + be * h[t - 1]
+  }
+  z <- eps / sqrt(h)
+  ll <- if (dist == "norm") sum(dnorm(z, log = TRUE) - 0.5 * log(h)) else
+    sum(lgamma((nu + 1) / 2) - lgamma(nu / 2) - 0.5 * log(pi * (nu - 2)) -
+          (nu + 1) / 2 * log(1 + z^2 / (nu - 2)) - 0.5 * log(h))
+  list(ll = ll, eps = eps, h = h, z = z, u = u)
+}
+
+armax_garch <- function(y, X, base, tipo = "garch", dist = "norm") {
+  b <- coef(base)
+  ini <- c(b["intercept"], b[colnames(X)], b["ar1"], b[c("ma1", "ma2")],
+           var(residuals(base)) * 0.1, 0.1, if (tipo == "garch") 0.8, if (dist == "std") 8)
+  nombres <- c("c", colnames(X), "ar1", "ma1", "ma2", "omega", "alpha1",
+               if (tipo == "garch") "beta1", if (dist == "std") "nu")
+  lower <- c(rep(-Inf, length(ini) - (2 + (tipo == "garch") + (dist == "std"))),
+             1e-6, 0, if (tipo == "garch") 0, if (dist == "std") 2.1)
+  upper <- c(rep(Inf, length(ini) - (2 + (tipo == "garch") + (dist == "std"))),
+             Inf, 1, if (tipo == "garch") 1, if (dist == "std") 200)
+  objetivo <- function(p) {
+    if (tipo == "garch" && p[length(nombres) - (dist == "std") - 1] +
+        p[length(nombres) - (dist == "std")] >= 0.9999) return(1e10)
+    f <- garch_filtro(p, y, X, tipo = tipo, dist = dist)$ll
+    if (!is.finite(f)) 1e10 else -f
+  }
+  o <- optim(ini, objetivo, method = "L-BFGS-B", lower = lower, upper = upper,
+             control = list(maxit = 5000))
+  H <- optimHess(o$par, objetivo)
+  se <- sqrt(pmax(diag(solve(H)), 0))
+  names(o$par) <- names(se) <- nombres
+  f <- garch_filtro(o$par, y, X, tipo = tipo, dist = dist)
+  k <- length(o$par); n <- length(y)
+  list(coef = o$par, se = se, ll = -o$value, aic = 2 * k - 2 * (-o$value),
+       bic = log(n) * k - 2 * (-o$value), eps = f$eps, h = f$h, z = f$z,
+       tipo = tipo, dist = dist, conv = o$convergence)
+}
+tabla_garch <- function(m, solo_var = TRUE) {
+  t <- tibble(Parámetro = names(m$coef), Estimación = m$coef, `Error est.` = m$se,
+              z = m$coef / m$se, `p-valor` = 2 * pnorm(-abs(m$coef / m$se)))
+  if (solo_var) t <- t %>% filter(Parámetro %in% c("c", "ar1", "ma1", "ma2", "omega", "alpha1", "beta1", "nu"))
+  t
+}
+```
+
+```{r}
+y_num <- as.numeric(y)
+g_arch   <- armax_garch(y_num, X_mes, pgd1, tipo = "arch",  dist = "norm")
+g_garch  <- armax_garch(y_num, X_mes, pgd1, tipo = "garch", dist = "norm")
+g_garcht <- armax_garch(y_num, X_mes, pgd1, tipo = "garch", dist = "std")
+
+# Para comparar en la misma base, la verosimilitud del PGD 1 homocedástico se calcula con el
+# mismo filtro condicional (alpha = beta = 0, omega = sigma^2)
+b1 <- coef(pgd1)
+ll0 <- garch_filtro(c(b1["intercept"], b1[colnames(X_mes)], b1["ar1"], b1[c("ma1", "ma2")],
+                      pgd1$sigma2, 0, 0), y_num, X_mes, tipo = "garch")$ll
+k0 <- length(coef(pgd1)) + 1; n_y <- length(y_num)
+tibble(Modelo = c("PGD 1 (varianza constante)", "ARCH(1)", "GARCH(1,1) normal", "GARCH(1,1) t-Student"),
+       `Log-veros.` = c(ll0, g_arch$ll, g_garch$ll, g_garcht$ll),
+       Parámetros = c(k0, length(g_arch$coef), length(g_garch$coef), length(g_garcht$coef)),
+       AIC = c(2 * k0 - 2 * ll0, g_arch$aic, g_garch$aic, g_garcht$aic),
+       BIC = c(log(n_y) * k0 - 2 * ll0, g_arch$bic, g_garch$bic, g_garcht$bic),
+       Convergencia = c(0, g_arch$conv, g_garch$conv, g_garcht$conv)) %>%
+  kable(digits = 2, caption = "Comparación de modelos de varianza (Convergencia = 0 indica éxito)")
+```
+
+```{r}
+rv <- 2 * (g_garch$ll - ll0)
+cat(sprintf("Razón de verosimilitud GARCH(1,1) vs. varianza constante: LR = %.2f, p = %.4f (2 g.l.)\n",
+            rv, pchisq(rv, 2, lower.tail = FALSE)))
+```
+
+```{r}
+tabla_garch(g_garch)  %>% kable(digits = 4, caption = "GARCH(1,1) normal – media ARMA y ecuación de varianza (dummies omitidas)")
+tabla_garch(g_garcht) %>% kable(digits = 4, caption = "GARCH(1,1) t-Student – media ARMA y ecuación de varianza (dummies omitidas)")
+```
+
+```{r}
+cat(sprintf("Persistencia α+β: normal = %.3f | t-Student = %.3f\n",
+            g_garch$coef["alpha1"] + g_garch$coef["beta1"], g_garcht$coef["alpha1"] + g_garcht$coef["beta1"]))
+cat(sprintf("Vida media de un choque de volatilidad (normal): %.1f meses\n",
+            log(0.5) / log(g_garch$coef["alpha1"] + g_garch$coef["beta1"])))
+```
+
+```{r}
+bind_cols(
+  validar(g_arch$z,   3, "ARCH(1)"),
+  validar(g_garch$z,  3, "GARCH(1,1) normal") %>% select(3),
+  validar(g_garcht$z, 3, "GARCH(1,1) t") %>% select(3)
+) %>% select(-`¿Se cumple? (5 %)`) %>%
+  kable(digits = 4, caption = "p-valores de las pruebas sobre residuos estandarizados")
+```
+
+```{r}
+# Prueba de bondad de ajuste a la t de Student (Kolmogorov-Smirnov sobre z reescalado)
+nu <- g_garcht$coef["nu"]
+ks_t <- ks.test(g_garcht$z * sqrt(nu / (nu - 2)), "pt", df = nu)
+cat(sprintf("KS: ¿z sigue una t con %.1f g.l.? p-valor = %.3f\n", nu, ks_t$p.value))
+```
+
+```{r}
+fig_a5 <- tibble(fecha = y_df$fecha, `GARCH(1,1) normal` = sqrt(g_garch$h), `GARCH(1,1) t` = sqrt(g_garcht$h)) %>%
+  pivot_longer(-fecha) %>%
+  ggplot(aes(fecha, value, colour = name)) + geom_line(linewidth = .6) +
+  scale_colour_manual(values = c("#1f5f8b", "#c0392b")) +
+  labs(title = "Desviación estándar condicional de la inflación mensual", x = NULL,
+       y = "pp", colour = NULL) +
+  theme_minimal(base_size = 11) + theme(legend.position = "top")
+fig_a5
+```
+
+# e) Pronóstico estático para noviembre de 2026 y evaluación
+
+## e.1 Pronóstico de noviembre de 2026
+
+```{r}
+x_nov <- matrix(0, 1, 11, dimnames = list(NULL, colnames(X_mes))); x_nov[, "Nov"] <- 1
+
+pron_garch <- function(m, x_new) {          # media y varianza a un paso del modelo GARCH
+  b <- m$coef; n <- length(y_num)
+  u_n  <- y_num[n] - b["c"] - sum(X_mes[n, ] * b[colnames(X_mes)])
+  mu   <- b["c"] + sum(x_new * b[colnames(X_mes)]) + b["ar1"] * u_n +
+          b["ma1"] * m$eps[n] + b["ma2"] * m$eps[n - 1]
+  h    <- b["omega"] + b["alpha1"] * m$eps[n]^2 + ifelse(is.na(b["beta1"]), 0, b["beta1"]) * m$h[n]
+  q    <- if (m$dist == "std") qt(.975, b["nu"]) * sqrt((b["nu"] - 2) / b["nu"]) else qnorm(.975)
+  c(media = unname(mu), inf = unname(mu - q * sqrt(h)), sup = unname(mu + q * sqrt(h)), sd = unname(sqrt(h)))
+}
+f1 <- forecast(pgd1, xreg = x_nov, h = 1, level = 95)
+f2 <- forecast(pgd2, h = 1, level = 95)
+pron <- rbind(
+  `PGD 1: ARMA(1,2) + dummies`  = c(media = f1$mean[1], inf = f1$lower[1], sup = f1$upper[1], sd = sqrt(pgd1$sigma2)),
+  `PGD 2: SARIMA(1,0,0)(1,0,1)12` = c(media = f2$mean[1], inf = f2$lower[1], sup = f2$upper[1], sd = sqrt(pgd2$sigma2)),
+  `PGD 1 + GARCH(1,1) normal`   = pron_garch(g_garch, x_nov),
+  `PGD 1 + GARCH(1,1) t`        = pron_garch(g_garcht, x_nov))
+
+ipc_oct26 <- ipc$indice[ipc$fecha == as.Date("2026-10-01")]
+ipc_nov25 <- ipc$indice[ipc$fecha == as.Date("2025-11-01")]
+a_anual <- function(m) (ipc_oct26 * (1 + m / 100) / ipc_nov25 - 1) * 100
+
+tabla_pron <- as_tibble(pron, rownames = "Modelo") %>%
+  transmute(Modelo, `Mensual (%)` = media, `IC 95 % inf.` = inf, `IC 95 % sup.` = sup,
+            `Anual implícita (%)` = a_anual(media),
+            `Anual IC inf.` = a_anual(inf), `Anual IC sup.` = a_anual(sup))
+write.csv(tabla_pron, file.path(dir_salida, "pronostico_nov2026.csv"), row.names = FALSE)
+tabla_pron %>% kable(digits = 3, caption = "Pronóstico estático de la inflación de noviembre de 2026")
+```
+
+```{r}
+# Cuando el DANE publique el dato de noviembre de 2026 y se actualice la base, se compara aquí
+real_nov <- ipc %>% filter(fecha == as.Date("2026-11-01"))
+if (nrow(real_nov) == 1 && !is.na(real_nov$mensual)) {
+  as_tibble(pron, rownames = "Modelo") %>%
+    mutate(Real = real_nov$mensual, Error = Real - media,
+           `¿Dentro del IC 95 %?` = ifelse(Real >= inf & Real <= sup, "Sí", "No")) %>%
+    kable(digits = 3, caption = "Evaluación con el dato observado de noviembre de 2026")
+} else cat("El dato de noviembre de 2026 aún no está en la base; la evaluación formal se hace fuera de muestra (e.2).\n")
+```
+
+## e.2 Evaluación de la calidad del pronóstico
+
+```{r}
+corte <- which(y_df$fecha == as.Date("2025-10-01"))
+idx_test <- (corte + 1):length(y)
+y_tr <- ts(y_num[1:corte], start = c(2001, 1), frequency = 12)
+
+m1_tr <- Arima(y_tr, order = pgd1_ord, xreg = X_mes[1:corte, ], include.mean = TRUE, method = "ML")
+m2_tr <- Arima(y_tr, order = pgd2_ord, seasonal = list(order = pgd2_est, period = 12),
+               include.mean = TRUE, method = "ML")
+g_tr  <- armax_garch(y_num[1:corte], X_mes[1:corte, ], m1_tr, tipo = "garch", dist = "norm")
+
+# Pronóstico estático: se aplica el modelo con parámetros fijos a toda la serie y se toma el
+# valor ajustado a un paso (fitted) en el periodo de prueba
+f1_all <- fitted(Arima(y, model = m1_tr, xreg = X_mes))
+f2_all <- fitted(Arima(y, model = m2_tr))
+gf  <- garch_filtro(g_tr$coef, y_num, X_mes, tipo = "garch", dist = "norm")
+f3_all <- y_num - gf$eps
+h3_all <- gf$h
+
+eval_df <- tibble(fecha = y_df$fecha[idx_test], real = y_num[idx_test],
+                  `PGD 1` = as.numeric(f1_all[idx_test]), `PGD 2` = as.numeric(f2_all[idx_test]),
+                  `PGD 1 + GARCH` = f3_all[idx_test],
+                  `Caminata aleatoria` = y_num[idx_test - 1])
+s_pop <- function(x) sqrt(mean((x - mean(x))^2))
+theil <- function(f, a) {
+  ecm <- mean((f - a)^2)
+  c(RECM = sqrt(ecm), EAM = mean(abs(f - a)), `U Theil` = sqrt(ecm) / (sqrt(mean(f^2)) + sqrt(mean(a^2))),
+    `U^M (sesgo)` = (mean(f) - mean(a))^2 / ecm,
+    `U^S (varianza)` = (s_pop(f) - s_pop(a))^2 / ecm,
+    `U^C (covarianza)` = 2 * (1 - cor(f, a)) * s_pop(f) * s_pop(a) / ecm)
+}
+mods_e <- c("PGD 1", "PGD 2", "PGD 1 + GARCH", "Caminata aleatoria")
+tabla_eval <- t(sapply(mods_e, function(m) theil(eval_df[[m]], eval_df$real)))
+write.csv(as_tibble(tabla_eval, rownames = "Modelo"), file.path(dir_salida, "evaluacion_fuera_muestra.csv"),
+          row.names = FALSE)
+tabla_eval %>%
+  kable(digits = 4, caption = "Evaluación fuera de muestra, nov-2025 a oct-2026 (12 pronósticos estáticos)")
+```
+
+```{r}
+# Evaluación informal: bandas de pronóstico al 95 % y cobertura
+ic_df <- eval_df %>%
+  mutate(inf1 = `PGD 1` - 1.96 * sqrt(m1_tr$sigma2), sup1 = `PGD 1` + 1.96 * sqrt(m1_tr$sigma2),
+         infg = `PGD 1 + GARCH` - 1.96 * sqrt(h3_all[idx_test]),
+         supg = `PGD 1 + GARCH` + 1.96 * sqrt(h3_all[idx_test]))
+cat(sprintf("Cobertura del IC 95 %%: PGD 1 = %d/12 | PGD 1 + GARCH = %d/12\n",
+            sum(ic_df$real >= ic_df$inf1 & ic_df$real <= ic_df$sup1),
+            sum(ic_df$real >= ic_df$infg & ic_df$real <= ic_df$supg)))
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 5
+nov <- tibble(fecha = as.Date("2026-11-01"), media = pron["PGD 1 + GARCH(1,1) normal", "media"],
+              inf = pron["PGD 1 + GARCH(1,1) normal", "inf"], sup = pron["PGD 1 + GARCH(1,1) normal", "sup"])
+fig_a6 <- ggplot(ic_df, aes(fecha)) +
+  geom_ribbon(aes(ymin = infg, ymax = supg), fill = "#1f5f8b", alpha = .15) +
+  geom_line(aes(y = `PGD 1 + GARCH`, colour = "PGD 1 + GARCH"), linewidth = .8) +
+  geom_line(aes(y = `PGD 2`, colour = "PGD 2"), linewidth = .6, linetype = "dashed") +
+  geom_point(aes(y = real, colour = "Observado"), size = 2.4) +
+  geom_errorbar(data = nov, aes(x = fecha, ymin = inf, ymax = sup), width = 8, colour = "#c0392b") +
+  geom_point(data = nov, aes(x = fecha, y = media), colour = "#c0392b", size = 3, shape = 18) +
+  annotate("text", x = nov$fecha, y = nov$sup, label = "Nov-2026\n(pronóstico)", vjust = -0.3, size = 3.3, colour = "#c0392b") +
+  scale_colour_manual(values = c("Observado" = "black", "PGD 1 + GARCH" = "#1f5f8b", "PGD 2" = "#e67e22")) +
+  labs(title = "Pronóstico estático a un paso e IC 95 %: nov-2025 a oct-2026 y noviembre de 2026",
+       x = NULL, y = "Inflación mensual (%)", colour = NULL) +
+  theme_minimal(base_size = 11) + theme(legend.position = "top")
+fig_a6
+```
+
+## e.3 Gráfico de abanico (fan chart)
+
+```{r}
+niveles <- c(0.30, 0.60, 0.90, 0.95)
+mu_nov <- pron["PGD 1 + GARCH(1,1) normal", "media"]
+sd_nov <- pron["PGD 1 + GARCH(1,1) normal", "sd"]
+bandas <- tibble(Banda = paste0(niveles * 100, " %"),
+                 z = qnorm(0.5 + niveles / 2),
+                 `Mensual inf. (%)` = mu_nov - z * sd_nov,
+                 `Mensual sup. (%)` = mu_nov + z * sd_nov) %>%
+  mutate(`Anual inf. (%)` = a_anual(`Mensual inf. (%)`),
+         `Anual sup. (%)` = a_anual(`Mensual sup. (%)`))
+bandas %>% select(-z) %>%
+  kable(digits = 3, caption = sprintf("Bandas de probabilidad para noviembre de 2026 (centro: %.3f %% mensual, %.2f %% anual)",
+                                      mu_nov, a_anual(mu_nov)))
+```
+
+```{r}
+# Calibración: ¿con qué frecuencia cayó el dato observado en cada banda durante nov-2025 a oct-2026?
+cobertura <- sapply(niveles, function(nv) {
+  z <- qnorm(0.5 + nv / 2)
+  mean(abs(eval_df$real - eval_df$`PGD 1 + GARCH`) <= z * sqrt(h3_all[idx_test]))
+})
+tibble(Banda = paste0(niveles * 100, " %"), `Cobertura esperada` = niveles,
+       `Cobertura observada (12 meses)` = cobertura) %>%
+  kable(digits = 2, caption = "Calibración de las bandas fuera de muestra")
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 5
+hist_fan <- y_df %>% filter(fecha >= as.Date("2024-11-01")) %>% select(fecha, mensual)
+ultimo_obs <- tail(hist_fan, 1)
+fan_df <- bandas %>% filter(Banda != "95 %") %>%
+  mutate(Banda = factor(Banda, levels = c("90 %", "60 %", "30 %")))
+# Abanico: conecta el último dato observado con las bandas de noviembre
+fan_poly <- fan_df %>% rowwise() %>%
+  do(tibble(Banda = .$Banda,
+            x = c(ultimo_obs$fecha, as.Date("2026-11-01"), as.Date("2026-11-01"), ultimo_obs$fecha),
+            y = c(ultimo_obs$mensual, .$`Mensual sup. (%)`, .$`Mensual inf. (%)`, ultimo_obs$mensual))) %>%
+  ungroup()
+fig_a7 <- ggplot() +
+  geom_polygon(data = fan_poly, aes(x, y, fill = Banda, group = Banda)) +
+  scale_fill_manual(values = c("90 %" = "#f5c6c0", "60 %" = "#e8897e", "30 %" = "#c0392b"),
+                    name = "Probabilidad") +
+  geom_line(data = hist_fan, aes(fecha, mensual), colour = "#1f5f8b", linewidth = .8) +
+  geom_point(data = hist_fan, aes(fecha, mensual), colour = "#1f5f8b", size = 1.6) +
+  geom_point(aes(as.Date("2026-11-01"), mu_nov), colour = "black", size = 2.5, shape = 18) +
+  annotate("text", x = as.Date("2026-11-01"), y = mu_nov, label = sprintf("  %.2f %%", mu_nov),
+           hjust = 0, size = 3.5) +
+  scale_x_date(date_breaks = "2 months", date_labels = "%b-%y",
+               expand = expansion(mult = c(.01, .06))) +
+  labs(title = "Gráfico de abanico: pronóstico de la inflación mensual de noviembre de 2026",
+       subtitle = "Modelo ARMA(1,2) + dummies con errores GARCH(1,1). Bandas de 30 %, 60 % y 90 % de probabilidad.",
+       x = NULL, y = "Inflación mensual (%)",
+       caption = "Fuente: DANE; cálculos propios.") +
+  theme_minimal(base_size = 11) + theme(legend.position = "top")
+fig_a7
+```
+
+# Exportación de figuras
+
+```{r}
+guardar_figura <- function(fig, archivo, ancho = 12, alto = 6) {
+  ggsave(file.path(dir_salida, archivo), fig, width = ancho, height = alto, dpi = 110, bg = "white")
+}
+guardar_figura(g,      "linea_tiempo_inflacion.png", 13, 7)
+guardar_figura(fig_a2, "inflacion_mensual_estacionalidad.png", 12, 7)
+guardar_figura(fig_a3, "fac_facp.png", 12, 7)
+guardar_figura(fig_a4, "residuos_pgd1.png", 12, 7)
+guardar_figura(fig_a5, "volatilidad_condicional.png", 12, 4.5)
+guardar_figura(fig_a6, "pronostico_fuera_muestra.png", 12, 5)
+guardar_figura(fig_a7, "fan_chart_nov2026.png", 12, 5)
+list.files(dir_salida)
+```
